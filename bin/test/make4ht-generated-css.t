@@ -5,6 +5,7 @@ use Test::More;
 use FindBin;
 use lib "$FindBin::Bin/../../lib";
 use Noosphere::RenderLog;
+use Noosphere::MathTypography;
 use File::Temp qw(tempdir);
 use Encode qw(decode FB_CROAK);
 use XML::LibXML;
@@ -38,6 +39,7 @@ my $body = <<'HTML';
 <h2>Table formatting</h2>
 <p><span id="textcolor1">Nominal</span>, <span id="textcolor3">Critical</span></p>
 <p><span id="textcolor5">E = mc<sup>2</sup></span></p>
+<p id="inline-division">10<sup>-15</sup><span class="cmmi-12">&#8725;</span>(8.854 times 10<sup>-12</sup>)</p>
 <p><a href="https://example.org"><span id="textcolor9">Reference</span></a></p>
 <table class="tabular"><tr><td id="TBL-16-3-2">Caution</td><td id="TBL-16-4-2">Nominal</td></tr></table>
 <p class="crosslinks">Print navigation</p>
@@ -79,6 +81,9 @@ like($html, qr/\\3b1 /, 'Unicode CSS uses CSS escapes');
 unlike($html, qr/[^\x00-\x7f]/, 'cached output remains ASCII');
 like($html, qr/max-width: 52em/, 'existing article typography retained');
 like($html, qr/<h2>Table formatting/, 'article body retained');
+like($html, qr{<span class="cmmi-12"><span class="pl-math-division-slash">&#8725;</span></span>},
+    'fresh rendering and previews receive the same inline division markup as old cache reads');
+like($html, qr/class="pl-math-division-spacing"/, 'fresh output includes its own spacing style');
 like($html, qr{src="https://example\.org/cache/local-figure\.png"}, 'relative generated assets use the cache URL');
 like($html, qr{src="https://www\.youtube-nocookie\.com/embed/6oGjAlrHjtE"}, 'absolute iframe URLs are not rewritten as cache assets');
 my $xml = eval { XML::LibXML->load_xml(string => "<content>$html</content>") };
