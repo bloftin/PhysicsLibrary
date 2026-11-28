@@ -2,6 +2,7 @@ package Noosphere;
 
 use strict;
 use Noosphere::RenderLog;
+use Noosphere::MathTypography;
 use Noosphere::Util;
 use Noosphere::Charset;
 use HTML::Entities;
@@ -1574,6 +1575,7 @@ EOF
 
 	my $document_style = Noosphere::RenderLog::run('html.generated_css', sub { make4ht_document_style($dir, $filename) });
 	$file = "$make4ht_style<div class=\"pl-make4ht-content\">$document_style$file</div>";
+	$file = Noosphere::spaceMake4htDivisionSlashes($file);
 	#dwarn "postProcessL2hIndex final html:\n $file";
 	# write it out to standard location
 	#
@@ -1709,6 +1711,9 @@ sub getRenderedObjectHtml {
 	my $dir = "$path/$table/$id/$method";
  	 	
 	my $html = readFile("$dir/".getConfig('rendering_output_file'));
+	# Present old make4ht caches with the same typography as new renders.
+	# Do not rewrite cache files or invoke TeX just to add inline spacing.
+	$html = Noosphere::spaceMake4htDivisionSlashes($html) if $method eq 'make4ht';
     #dwarn "PATH to object is $path $dir";
 	#dwarn "The html is : $html";
 
