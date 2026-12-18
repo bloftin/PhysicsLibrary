@@ -1,6 +1,20 @@
 {
   "schema_version": 1,
   "resources": {
+    "convolution-lab": {
+      "title": "Convolution Lab: Discrete and Continuous Signals",
+      "language": "Julia",
+      "version": "1.10.12",
+      "reproducibility": "Offline flip-and-slide, shifted responses, signed overlap, convolution/correlation and midpoint-to-integral comparisons. Full linear FFT and adaptive integrals checked against 102 exact discrete and 972 independent Julia quadrature rows. Includes source, environments, tests, CSV and provenance.",
+      "explorer": "index.html",
+      "source": "convolution-lab.zip",
+      "provenance": "provenance.toml",
+      "license": "LICENSE.txt",
+      "datasets": [
+        {"label": "Exact Julia discrete convolution and correlation", "file": "discrete.csv"},
+        {"label": "Julia continuous convolution and correlation", "file": "continuous.csv"}
+      ]
+    },
     "potential-work-lab": {
       "title": "Charge, Potential and Work Lab (E01)",
       "language": "Julia",
