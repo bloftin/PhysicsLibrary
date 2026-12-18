@@ -1,0 +1,21 @@
+article = "https://physicslibrary.org/encyclopedia/ChristmasTreeCoordinateSystem.html"
+article_id = 1656
+article_version = 2
+julia_version = "1.10.12"
+reference_generator = "julia --startup-file=no --project=. christmas-tree-coordinates.jl"
+reference_method = "256-bit BigFloat mapping; rotation matrix times local derivative matrix; independent determinant and tangent angles"
+browser_method = "Analytic power-law or cylindrical map with linear angular displacement; explicit Cartesian coordinate tangents"
+rendering = "Three.js 0.180.0 / OrbitControls, D3 7.9.0 linked plots, Lucide 0.468.0 icons; bundled offline"
+units = "Cartesian distances and H,R0 in metres; internal angles and exported angles in radians; control angles in degrees; rho,p,N dimensionless"
+scope = "Static idealized axisymmetric envelope; grid twist is relabeling, not mechanical rotation; no botanical, electrical or dynamical model"
+mapping = "R=R0*(1-z/H)^p or R0; psi=2*pi*N*z/H; r=rho*R; phi=theta+psi; x=r*cos(phi); y=r*sin(phi)"
+singularities = "Axis angle undefined; tapered apex inverse rho and theta undefined; slope unbounded at apex when p<1; finite chart cannot represent r>0 at collapsed apex"
+visuals = "Common Cartesian length scale; normalized tangent arrows, actual derivatives in table; sampled surface meshes and interpolated drawing curves; markers equally spaced in height, not arc length"
+reference_cases = 12
+reference_points = 732
+reference_csv_sha256 = "3fcd8fee59bcf60ecce97a5078ba0ed0e5e4c822f61e394fbd3eb176966d2604"
+christmas_tree_coordinates_jl_sha256 = "54d4e2cdcb6b139575a046f10ab44967bddd6477083955eea266df18b30a2b71"
+model_js_sha256 = "1ad626d9e1adf079bb75011d465df4816b9b536fe87af161323a48b42803d446"
+Manifest_toml_sha256 = "8d88f52d74183c951753e489a2b869bdcc5c230b2eeadc158e43d0a14ee15506"
+pnpm_lock_yaml_sha256 = "dd7d2ec3ee50426c1979d3d8ec6cd9b357354a3fe66961705ab4abb107c4bfbc"
+viewer_sha256 = "d34a18020fdd36f04a237dd6decc2279b969d98de82f71f3dc56c577cb85962b"

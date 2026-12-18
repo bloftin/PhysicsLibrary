@@ -1,6 +1,19 @@
 {
   "schema_version": 1,
   "resources": {
+    "christmas-tree-coordinates": {
+      "title": "Christmas Tree Coordinates (CTP01)",
+      "language": "Julia",
+      "version": "1.10.12",
+      "reproducibility": "Offline 3D tapered/twisted coordinates, linked slices, forward/inverse maps, curves, basis directions and singularities. Analytic geometry checked against 732 independent 256-bit Julia reference points. Includes source, pinned environments, tests, CSV and provenance; no server computation.",
+      "explorer": "index.html",
+      "source": "christmas-tree-coordinates.zip",
+      "provenance": "provenance.toml",
+      "license": "LICENSE.txt",
+      "datasets": [
+        {"label": "Julia coordinate, tangent and Jacobian references", "file": "reference.csv"}
+      ]
+    },
     "convolution-lab": {
       "title": "Convolution Lab: Discrete and Continuous Signals",
       "language": "Julia",
