@@ -9,6 +9,8 @@ use Template;
 use HTML::Parser;
 use HTML::Entities qw(encode_entities decode_entities);
 use URI::Escape qw(uri_escape);
+use Encode qw(encode decode FB_CROAK is_utf8);
+use Noosphere::Charset;
 use Noosphere::TemplateNS;
 use Noosphere::RequestForm;
 
@@ -31,7 +33,6 @@ sub normalize { $_[0] }
 sub swaptitle { $_[0] }
 sub uniquename { 'DraftArticle' }
 sub htmlToLatin1 { $_[0] }
-sub normalizeEncyclopediaSourceParams { }
 sub normalizePronunciation { $_[1] }
 sub blank { !defined($_[0]) || $_[0] !~ /\S/ }
 sub nb { !blank($_[0]) }
@@ -102,7 +103,7 @@ my ($math_box) = readFile("$root/lib/Noosphere/Layout.pm") =~ /(^sub mathBox\b.*
 die 'Missing mathBox' unless defined $math_box;
 eval $math_box;
 die $@ if $@;
-for my $name (qw(addEncyclopedia refreshAddEncyclopedia previewEncyclopedia checkEncyclopediaEntry insertEncyclopedia)) {
+for my $name (qw(normalizeEncyclopediaMetadataParams normalizeEncyclopediaSourceParams normalizeSubmittedTeXSource addEncyclopedia refreshAddEncyclopedia previewEncyclopedia checkEncyclopediaEntry insertEncyclopedia)) {
     my ($body) = $source =~ /(^sub \Q$name\E\b.*?)(?=^sub |\z)/ms;
     die "Missing $name" unless defined $body;
     eval $body;
@@ -260,6 +261,83 @@ subtest 'real creation and preview handlers preserve the workflow' => sub {
     is($insert_count, $before, 'duplicate does not insert');
     $duplicate = 0; $insert_ok = 1;
 };
+subtest 'UTF-8 metadata survives repeated filebox and preview round trips' => sub {
+    my $keywords = "wave equation, Schr\x{f6}dinger equation";
+    my $draft = {%$params, keywords => encode('UTF-8', $keywords),
+        synonyms => encode('UTF-8', "Schr\x{f6}dinger"),
+        defines => encode('UTF-8', "op\x{e9}rateur"),
+        data => encode('UTF-8', "Schr\x{f6}dinger \x{3b1}")};
+    no warnings 'redefine';
+    local *renderEnPreview = sub { decode('UTF-8', '<p>Decoded make4ht preview</p>') };
+    for my $action (qw(upload preview remove preview upload preview)) {
+        my %request = %$draft;
+        $action eq 'preview' ? ($request{preview} = 'preview') : ($request{filebox} = $action);
+        my $html = addEncyclopedia(\%request, $user);
+        my $wire = is_utf8($html) ? encode('UTF-8', $html) : $html;
+        my $browser = decode('UTF-8', $wire, FB_CROAK);
+        my %controls = map {$_->{name} => $_} @{contract($browser)->{controls}};
+        is($controls{keywords}{value}, $keywords, "$action preserves the original accent in the browser");
+        is($controls{synonyms}{value}, "Schr\x{f6}dinger", "$action preserves accented synonyms");
+        is($controls{defines}{value}, "op\x{e9}rateur", "$action preserves accented definitions");
+        is($controls{data}{value}, q{Schr\"odinger \ensuremath{\alpha}}, "$action preserves normalized TeX, without mojibake");
+        $draft->{$_} = encode('UTF-8', $controls{$_}{value})
+            for qw(title parent class synonyms defines related keywords pronounce preamble data);
+    }
+    @insert_values = (); @effects = ();
+    $insert_ok = 0;
+    like(insertEncyclopedia($draft, $user), qr/Couldn't insert your item/, 'controlled failure stops the write workflow');
+    is($insert_values[10], $keywords, 'MariaDB receives character text, not UTF-8 bytes or multiply encoded text');
+    is_deeply(\@effects, [], 'failed INSERT does not move files, index titles, fulfill requests or alter stats');
+    $insert_ok = 1;
+};
+subtest 'metadata decoding is idempotent and preserves existing input formats' => sub {
+    my $unicode = "Schr\x{f6}dinger & \"quoted\" <tag>";
+    for my $value ($unicode, encode('UTF-8', $unicode), "Schr\xf6dinger & \"quoted\" <tag>") {
+        my $draft = {map {$_ => $value} qw(title synonyms defines related keywords pronounce parent revcomment)};
+        normalizeEncyclopediaMetadataParams($draft);
+        normalizeEncyclopediaMetadataParams($draft);
+        is($draft->{$_}, $unicode, "$_ decoded once, with legacy Latin-1 fallback")
+            for qw(title synonyms defines related keywords pronounce parent revcomment);
+    }
+    my $tex = {keywords => q{Schr\"odinger equation}, title => 'ordinary ASCII', data => 'not metadata'};
+    normalizeEncyclopediaMetadataParams($tex);
+    is($tex->{keywords}, q{Schr\"odinger equation}, 'existing TeX-style metadata unchanged');
+    is($tex->{data}, 'not metadata', 'metadata helper does not touch article content');
+    my $missing = {keywords => undef};
+    normalizeEncyclopediaMetadataParams($missing);
+    ok(!defined($missing->{keywords}), 'undefined value stays undefined');
+    ok(!exists($missing->{title}), 'missing value is not invented');
+    my $already_corrupt = {keywords => decode('ISO-8859-1', encode('UTF-8', "Schr\x{f6}dinger"))};
+    my $original = $already_corrupt->{keywords};
+    normalizeEncyclopediaMetadataParams($already_corrupt);
+    is($already_corrupt->{keywords}, $original, 'does not guess at or rewrite already-corrupt historical text');
+};
+SKIP: {
+    my $dsn = $ENV{ENTRY_METADATA_TEST_DSN} || '';
+    skip 'Set ENTRY_METADATA_TEST_DSN to a disposable MariaDB database ending in _test', 7
+        unless $dsn =~ /\Adbi:MariaDB:database=[a-z0-9_]+_test;/;
+    require DBI;
+    my $db = DBI->connect($dsn, undef, undef, {RaiseError => 1, PrintError => 0});
+    # Connection-local fixture only; no application tables are created or altered.
+    $db->do('CREATE TEMPORARY TABLE entry_metadata_encoding_probe (uid INT PRIMARY KEY, keywords TEXT) CHARACTER SET latin1 COLLATE latin1_swedish_ci');
+    my $keywords = "Schr\x{f6}dinger equation";
+    my $draft = {keywords => encode('UTF-8', $keywords)};
+    normalizeEncyclopediaSourceParams($draft);
+    my $sth = $db->prepare('INSERT INTO entry_metadata_encoding_probe (uid,keywords) VALUES (?,?)');
+    ok($sth->execute(1, $draft->{keywords}), 'normalized keyword inserts into a real Latin-1 MariaDB column');
+    is($db->selectrow_array('SELECT keywords FROM entry_metadata_encoding_probe WHERE uid=1'), $keywords, 'MariaDB retrieves the original accent');
+    my $hex = $db->selectrow_array('SELECT HEX(keywords) FROM entry_metadata_encoding_probe WHERE uid=1');
+    like($hex, qr/F6/, 'storage contains the Latin-1 umlaut');
+    unlike($hex, qr/C3B6/, 'UTF-8 bytes were not stored as Latin-1 characters');
+    my $corrupt = $keywords;
+    $corrupt = decode('ISO-8859-1', encode('UTF-8', $corrupt)) for 1..3;
+    my $inserted = eval { $sth->execute(2, $corrupt) };
+    ok(!$inserted, 'real MariaDB rejects the originally reported multiply encoded text');
+    like($@, qr/Incorrect string value/, 'reproduces the production failure class');
+    is($db->selectrow_array('SELECT COUNT(*) FROM entry_metadata_encoding_probe'), 1, 'failed encoding insert leaves no extra row');
+    $sth->finish();
+    $db->disconnect();
+}
 my $safe_added = render_form('addedencyclopedia.tt', {project_name => '<Physics & Library>', entry_url => '/?name="quote"&from=objects'});
 like($safe_added, qr/&lt;Physics &amp; Library&gt;/, 'confirmation project name escaped');
 like($safe_added, qr/name=&quot;quote&quot;&amp;from=objects/, 'confirmation URL escaped');
