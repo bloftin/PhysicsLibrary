@@ -93,6 +93,8 @@ sub cacheObject {
 	my $table = shift;
 	my $rec = shift;
 	my $method = shift;
+	# The background worker needs the reason without changing the boolean API.
+	my $outcome = shift || \my $unused_outcome;
 	my $id = $rec->{'uid'};
 	local $Noosphere::RenderLog::CURRENT = Noosphere::RenderLog::context(
 		getConfig('render_stage_logging'), $table, $id, $method);
@@ -100,18 +102,21 @@ sub cacheObject {
 	my ($valid,$build) = getcacheflags($table,$id,$method);
 
 	# Do not hold an Apache worker while another request renders this object.
+	$$outcome = 'busy';
 	return 0 if ($build == 1);
 
 	# The flag read above is advisory. Claim the build with one conditional
 	# update so concurrent requests cannot render into the same directory.
 	if (!setbuildflag_on($table, $id, $method)) {
 		($valid,$build) = getcacheflags($table,$id,$method);
+		$$outcome = 'ready' if $valid;
 		return $valid ? 1 : 0;
 	}
 
 	print "not valid and not building, so build it\n";
 	my $render_ok = 0;
 	my $render_error = '';
+	$$outcome = 'failed';
 
 	eval {
 		Noosphere::RenderLog::run('cache.cleanup', sub { cleanCache($table, $id, $method) });
@@ -132,7 +137,7 @@ sub cacheObject {
 			print "prepareEntryForRendering end\n";
 			$output = Noosphere::RenderLog::run('cache.pdf_presentation', sub { prepareCachedPDF($output, $table, $rec) }) if ($method eq 'pdf');
 			print "renderLaTeX start\n";
-			$render_ok = Noosphere::RenderLog::run('cache.render', sub { renderLaTeX($table, $rec->{'uid'}, $output, $method, $rec->{'name'}) });
+			$render_ok = Noosphere::RenderLog::run('cache.render', sub { renderLaTeX($table, $rec->{'uid'}, $output, $method, $rec->{'name'}, $outcome) });
 			print "renderLaTeX end\n";
 			print "writeLinksToFile start\n";
 			Noosphere::RenderLog::run('cache.write_links', sub { writeLinksToFile($table, $id, $method, $links) });
@@ -151,7 +156,7 @@ sub cacheObject {
 			$output = Noosphere::RenderLog::run('cache.pdf_presentation', sub { prepareCachedPDF($output, $table, $rec) }) if ($method eq 'pdf');
 			print "renderLaTeX coolab_tbl start\n";
 			my $name = normalize($rec->{'title'});
-			$render_ok = Noosphere::RenderLog::run('cache.render', sub { renderLaTeX($table, $rec->{'uid'}, $output, $method, $name) });
+			$render_ok = Noosphere::RenderLog::run('cache.render', sub { renderLaTeX($table, $rec->{'uid'}, $output, $method, $name, $outcome) });
 			print "renderLaTeX coolab_tbl end\n";
 			print "writeLinksToFile start\n";
 			Noosphere::RenderLog::run('cache.write_links', sub { writeLinksToFile($table, $id, $method, $links) });
@@ -161,6 +166,7 @@ sub cacheObject {
 	} or $render_error = $@ || 'unknown render error';
 
 	if ($render_error ne '') {
+		$$outcome = 'failed';
 		dwarn("render raised an exception for $table/$id/$method: $render_error");
 		setvalidflag_off($table, $id, $method);
 		setbuildflag_off($table, $id, $method);
@@ -168,6 +174,7 @@ sub cacheObject {
 	}
 
 	if ($render_ok) {
+		$$outcome = 'ready';
 		print "setvalidflag_on start\n";
 		setvalidflag_on($table, $id, $method);
 		print "setvalidflag_on end\n";
@@ -175,7 +182,7 @@ sub cacheObject {
 		setbuildflag_off($table, $id, $method);
 		print "setbuildflag_off end\n";
 	} else {
-		dwarn("render failed for $table/$id/$method; leaving cache invalid");
+		dwarn("render failed for $table/$id/$method; leaving cache invalid") if $$outcome eq 'failed';
 		print "setvalidflag_off start\n";
 		setvalidflag_off($table, $id, $method);
 		print "setvalidflag_off end\n";

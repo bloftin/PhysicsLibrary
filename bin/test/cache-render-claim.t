@@ -12,6 +12,7 @@ my @updates;
 my @flags;
 my $render_result = 1;
 my $render_exception = '';
+my $render_deferral;
 my $render_calls = 0;
 my $build_off_calls = 0;
 my $valid_on_calls = 0;
@@ -40,6 +41,8 @@ sub writeLinksToFile {}
 sub renderLaTeX {
     $render_calls++;
     die $render_exception if $render_exception ne '';
+    my $outcome = $_[5];
+    $$outcome = $render_deferral if defined $render_deferral;
     return $render_result;
 }
 sub dwarn {}
@@ -70,12 +73,14 @@ $render_calls = 0;
 $build_off_calls = 0;
 my $lost_debug = '';
 my $lost;
+my $outcome;
 {
     open my $capture, '>', \$lost_debug or die $!;
     local *STDOUT = $capture;
-    $lost = cacheObject('objects', $rec, 'make4ht');
+    $lost = cacheObject('objects', $rec, 'make4ht', \$outcome);
 }
 is($lost, 0, 'a competing request returns without rendering');
+is($outcome, 'busy', 'losing the claim is not an article failure');
 is($render_calls, 0, 'a competing request does not invoke the renderer');
 is($build_off_calls, 0, 'a competing request does not release another renderer claim');
 
@@ -111,13 +116,30 @@ my $failure;
 {
     open my $capture, '>', \$failure_debug or die $!;
     local *STDOUT = $capture;
-    $failure = cacheObject('objects', $rec, 'make4ht');
+    $failure = cacheObject('objects', $rec, 'make4ht', \$outcome);
 }
 is($failure, 0, 'renderer failure is returned');
+is($outcome, 'failed', 'the caller can back off an actual render failure');
 is($build_off_calls, 1, 'renderer failure releases its claim');
 is($valid_off_calls, 1, 'renderer failure leaves the cache invalid');
 is_deeply(\@finalization, ['valid-off', 'build-off'],
     'failed cache remains claimed until invalid state is recorded');
+
+for my $reason (qw(busy capacity unavailable)) {
+    @flags = ([0, 0]);
+    $render_deferral = $reason;
+    @finalization = ();
+    my $result;
+    {
+        open my $capture, '>', \my $debug or die $!;
+        local *STDOUT = $capture;
+        $result = cacheObject('objects', $rec, 'make4ht', \$outcome);
+    }
+    is($result, 0, 'deferral preserves boolean API');
+    is($outcome, $reason, 'the caller can distinguish ' . $reason);
+    is_deeply(\@finalization, ['valid-off', 'build-off'], 'deferral releases its claim');
+}
+$render_deferral = undef;
 
 @flags = ([0, 0]);
 $render_result = 1;
