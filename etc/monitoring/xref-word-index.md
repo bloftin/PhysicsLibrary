@@ -5,6 +5,15 @@ index update runs outside Apache requests so adding or editing an article does
 not perform a large database write on the request path. The `wordidx_state`
 marker records each article whose current source text has been indexed.
 
+For ordinary multiword titles, publication also checks that each required
+interior word occurs in the candidate's stored source. A common leading word
+such as "From" cannot invalidate a cache by itself when this check applies.
+This is a conservative filter, not a full phrase match; short titles and
+titles with TeX or non-ASCII spellings still use the legacy index lookup.
+Apache logs each completed lookup as `PL_XREF_INVALIDATE` with the number of
+required words and the number of articles selected. This filter needs no
+schema change or word-index rebuild and does not revalidate existing caches.
+
 Before running the worker, create the marker table:
 
 ```sh
