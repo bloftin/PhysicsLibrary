@@ -1,13 +1,8 @@
 #!/usr/bin/perl
 
-###############################################################################
-#
-# The background rendering script.  This exists to make sure the system is 
-# productive even during "idle" time (client-wise), and helps minimize the 
-# number of rendering waits the user is subject to.
-#
-###############################################################################
-
+# Rebuild a bounded batch of invalid render caches outside the web request path.
+use strict;
+use warnings;
 use DBI;
 use Fcntl qw(:flock);
 use File::Path qw(make_path);
@@ -15,20 +10,17 @@ use FindBin;
 use Getopt::Long qw(GetOptions);
 use lib "$FindBin::Bin/../lib";
 
-use Noosphere qw($dbh $DEBUG);
+use Noosphere;
 use Noosphere::DB;
 use Noosphere::Cache;
 use Noosphere::Config;
-use Noosphere::Cache;
+use Noosphere::RenderQueue;
 use Noosphere::Util;
 
 my $nsroot = "$FindBin::Bin/..";
-
 my $opt_table = '';
 GetOptions('table=s' => \$opt_table) or die "usage: $0 [--table TABLE]\n";
 
-# Render a small batch of every supported object cache method. Production cron
-# should keep RENDERALL_MAX_TOTAL low so the heavier PDF/PNG jobs cannot pile up.
 my @methods = split(/\s*,\s*/, $ENV{'RENDERALL_METHODS'} || 'make4ht,src,pdf,png');
 my $table = $opt_table || $ENV{'RENDERALL_TABLE'} || Noosphere::getConfig('en_tbl');
 my %supported_tables = map { $_ => 1 } (
@@ -36,201 +28,159 @@ my %supported_tables = map { $_ => 1 } (
 	Noosphere::getConfig('collab_tbl'),
 );
 die "unsupported render table '$table'\n" unless $supported_tables{$table};
+die "unsupported render method\n" if grep { !/\A[a-z0-9]+\z/ } @methods;
+
 my $rundir = "$nsroot/bin/run";
 my $runfile = "$rundir/renderall.running";
+my $statefile = "$rundir/renderall-retries.json";
 my $logdir = "$nsroot/log";
-my $remove_runfile = 0;
 my $max_total = $ENV{'RENDERALL_MAX_TOTAL'} || 2;
 my $max_per_method = $ENV{'RENDERALL_MAX_PER_METHOD'} || 1;
 my $max_skips_per_method = $ENV{'RENDERALL_MAX_SKIPS_PER_METHOD'} || 25;
-my $stale_lock_seconds = $ENV{'RENDERALL_STALE_LOCK_SECONDS'} || 3600;
-my $failure_cooldown_seconds = $ENV{'RENDERALL_FAILURE_COOLDOWN_SECONDS'} || 3600;
-$failure_cooldown_seconds = 0 if ($failure_cooldown_seconds !~ /^\d+$/);
+my $failure_cooldown_seconds = $ENV{'RENDERALL_FAILURE_COOLDOWN_SECONDS'} // 3600;
+die "RENDERALL_FAILURE_COOLDOWN_SECONDS must be a nonnegative integer\n"
+	unless $failure_cooldown_seconds =~ /\A[0-9]{1,9}\z/;
 
-$|=1;
-
+$| = 1;
 require_apache_user();
 make_path($rundir) unless -d $rundir;
 make_path($logdir) unless -d $logdir;
-open(my $lockfh, '+>>', $runfile) or die "could not open $runfile: $!";
-if (!flock($lockfh, LOCK_EX | LOCK_NB)) {
-	exit 1;
-}
-seek($lockfh, 0, 0);
-truncate($lockfh, 0);
-print $lockfh "$$\n";
-$remove_runfile = 1;
-END {
-	unlink $runfile if $remove_runfile && defined $runfile;
-}
-$SIG{'INT'} = $SIG{'TERM'} = sub {
-	unlink $runfile if $remove_runfile && defined $runfile;
-	exit 124;
-};
+open my $lockfh, '+>>', $runfile or die "could not open $runfile: $!";
+exit 1 unless flock($lockfh, LOCK_EX | LOCK_NB);
+# Keep the inode stable so separate runs cannot lock different files.
+$SIG{'INT'} = $SIG{'TERM'} = sub { exit 124 };
+my $retry_state = Noosphere::RenderQueue::load_state($statefile);
 
-$DEBUG = 2;	 # dont need debugging of database access
-
-open STDERR, ">", "$logdir/error-renderall";
-
-# connect to the database
-#
-$dbh = Noosphere::dbConnect;
+$Noosphere::DEBUG = 2;
+open STDERR, '>', "$logdir/error-renderall" or die "cannot open render error log: $!";
+my $dbh = $Noosphere::dbh = Noosphere::dbConnect() or die "could not connect to the database\n";
 
 print "removing dead $table cache rows\n";
-
-# remove dead cache rows
-#
 my ($rv,$sth) = Noosphere::dbLowLevelSelect($dbh,"select distinct cache.objectid from cache left outer join $table on cache.objectid = $table.uid where cache.tbl='$table' and $table.uid is null");
+die "could not check for dangling cache rows\n" unless $rv;
 while (my $row = $sth->fetchrow_hashref()) {
 	print "dangling cacheref ($row->{objectid}), deleting\n";
 	Noosphere::deletecacheflags($table,$row->{objectid});
-	
 }
 $sth->finish();
 
 print "checking for invalid objects and rendering\n";
-
 my $rendered_total = 0;
+my $paused = 0;
 foreach my $method (@methods) {
+	last if $paused || $rendered_total >= $max_total;
 	my $rendered = 0;
 	my $failed = 0;
 	my $skipped = 0;
-	my %skip_objectid;
-	while ($rendered < $max_per_method && $rendered_total < $max_total && $skipped < $max_skips_per_method && (my $row = getNextRow($table, $method, \%skip_objectid))) {
-		if (!prepareRenderLock($table, $row->{'objectid'}, $method)) {
-			print "skipping $row->{title} ($row->{objectid}) [$method]; render lock is active or unavailable\n";
-			$skip_objectid{$row->{'objectid'}} = 1;
+	my $retries = ($retry_state->{$table}{$method} ||= {});
+	my $previous_count = keys %$retries;
+	my @jobs = Noosphere::RenderQueue::select_jobs(getQueueRows($table, $method), $retries, time);
+	Noosphere::RenderQueue::save_state($statefile, $retry_state) if keys(%$retries) != $previous_count;
+	foreach my $row (@jobs) {
+		last if $rendered >= $max_per_method || $rendered_total >= $max_total || $skipped >= $max_skips_per_method;
+		my $id = $row->{objectid};
+		if (!renderLockAvailable($table, $id, $method) ||
+			($row->{build} && !releaseStaleClaim($table, $id, $method))) {
+			print "deferred $table/$id/$method: render lock or build claim\n";
 			$skipped++;
+			next;
+		}
+
+		my ($rv,$sth) = Noosphere::dbSelect($dbh,{WHAT=>"*",FROM=>$table,WHERE=>"uid=$id"});
+		die "could not fetch render object $table/$id\n" unless $rv;
+		my $rec = $sth->fetchrow_hashref();
+		$sth->finish();
+		next unless $rec;
+
+		print "rendering $rec->{title} ($id) [$method]\n";
+		my $outcome;
+		my $render_ok;
+		{
+			local *STDOUT;
+			open STDOUT, '>>', "$logdir/stdout-renderall" or die "cannot open render output log: $!";
+			print "cacheObject: $table/$id/$method\n";
+			$render_ok = Noosphere::cacheObject($table, $rec, $method, \$outcome);
+		}
+		if ($outcome ne 'ready' && $outcome ne 'failed') {
+			print "deferred $table/$id/$method: $outcome\n";
+			$skipped++;
+			# A busy host-wide lock would also block the next candidate.
+			$paused = 1 if $outcome eq 'capacity' || $outcome eq 'unavailable';
+			last if $paused;
 			next;
 		}
 
 		$rendered++;
 		$rendered_total++;
-	
-		# message, and fix timed out build
-		#
-		if ($row->{'build'}==1) {
-			print "timed out $row->{title} ($row->{objectid}), rerendering ";
-			Noosphere::setbuildflag_off($table,$row->{'objectid'},$method);
+		if ($render_ok) {
+			Noosphere::RenderQueue::save_state($statefile, $retry_state) if delete $retries->{$id};
 		} else {
-			print "rendering $row->{title} ($row->{objectid}) ";
-		}
-
-		# get the full row record
-		#
-		my ($rv,$sth) = Noosphere::dbSelect($dbh,{WHAT=>"*",FROM=>$table,WHERE=>"uid=$row->{objectid}"});
-		my $rec = $sth->fetchrow_hashref();
-		$sth->finish();
-
-		print "got rec $rec->{title} $rec->{uid}\n";
-		my ($valid,$build)=Noosphere::getcacheflags($table,$rec->{uid},$method);
-		print "cache flags build=$build, valid=$valid\n";
-
-		# render the object to cache
-		#
-		print "[$method]";
-	
-		open(OLDOUT, ">&STDOUT");
-		open STDOUT, ">>$logdir/stdout-renderall";
-		print "\ncacheObject: table:\n $table";	
-		print "rec: $rec->{title} ($rec->{uid})\n";
-		my $render_ok = Noosphere::cacheObject($table, $rec, $method);
-		open(STDOUT, ">&OLDOUT");
-		if (!$render_ok) {
-			$skip_objectid{$row->{'objectid'}} = 1;
 			$failed++;
+			my $retry = Noosphere::RenderQueue::record_failure(
+				$retries, $id, $rec, time, $failure_cooldown_seconds);
+			Noosphere::RenderQueue::save_state($statefile, $retry_state);
+			print "retry scheduled for $table/$id/$method; failures=$retry->{failures} retry_at="
+				. scalar(gmtime($retry->{retry_at})) . " UTC\n";
 		}
-
-		print "\n";
 	}
 	print "rendered $rendered $method objects";
-	print ", failed $failed" if ($failed);
-	print ", skipped $skipped locked objects" if ($skipped);
+	print ", failed $failed" if $failed;
+	print ", deferred $skipped" if $skipped;
 	print "\n";
-
 }
 print "rendered $rendered_total total objects\n";
 
-close STDERR;
+sub sqlInterval {
+	my ($seconds) = @_;
+	return Noosphere::getConfig('dbms') eq 'pg'
+		? "interval '$seconds seconds'" : "interval $seconds SECOND";
+}
 
-unlink $runfile;
-$remove_runfile = 0;
-
-###############################################################################
-
-sub getNextRow {
-	my $table = shift;
-	my $method = shift;
-	my $skip_objectid = shift || {};
-	
-	my $int;
-	$int = "interval '10 minutes'" if Noosphere::getConfig('dbms') eq 'pg';
-	$int = "interval 10 MINUTE" if Noosphere::getConfig('dbms') eq 'mysql';
-	$int = "interval 10 MINUTE" if Noosphere::getConfig('dbms') eq 'MariaDB';
-
-	my $failure_int;
-	$failure_int = "interval '$failure_cooldown_seconds seconds'" if Noosphere::getConfig('dbms') eq 'pg';
-	$failure_int = "interval $failure_cooldown_seconds SECOND" if Noosphere::getConfig('dbms') eq 'mysql';
-	$failure_int = "interval $failure_cooldown_seconds SECOND" if Noosphere::getConfig('dbms') eq 'MariaDB';
-
-	my $skip = '';
-	if (%$skip_objectid) {
-		my @ids = grep { /^\d+$/ } keys %$skip_objectid;
-		$skip = " and cache.objectid not in (".join(',', @ids).")" if (@ids);
-	}
-	
+sub getQueueRows {
+	my ($table, $method) = @_;
+	my $stale = sqlInterval(600);
+	my $recent = sqlInterval($failure_cooldown_seconds);
+	# touched also tracks foreground attempts, so keep the existing quiet
+	# period even when there is no background retry record.
 	my ($rv,$sth) = Noosphere::dbSelect($dbh,{
-		 WHAT => "cache.objectid,cache.build,cache.touched,$table.title",
-		 FROM => "cache,$table",
-		 WHERE => "cache.tbl='$table' and cache.valid=0 and ((cache.build=0 and cache.touched <= now() - $failure_int) or (cache.build=1 and cache.touched <= now() - $int)) and $table.uid=cache.objectid and cache.method='$method'$skip",
-		 LIMIT => 1});
-
-	return undef if ($sth->rows()<1);
-	
-	my $row = $sth->fetchrow_hashref();
+		WHAT => "cache.objectid,cache.build,o.version,o.modified,"
+			. "CASE WHEN cache.touched IS NULL OR (cache.build=0 AND cache.touched <= now() - $recent)"
+			. " OR (cache.build=1 AND cache.touched <= now() - $stale) THEN 1 ELSE 0 END AS eligible",
+		FROM => "cache join $table o on o.uid=cache.objectid",
+		WHERE => "cache.tbl='$table' and cache.valid=0 and cache.method='$method'",
+		'ORDER BY' => "cache.touched,cache.objectid",
+	});
+	die "could not read render queue for $table/$method\n" unless $rv;
+	my $rows = $sth->fetchall_arrayref({});
 	$sth->finish();
+	return $rows;
+}
 
-	return $row;
+sub releaseStaleClaim {
+	my ($table,$id,$method) = @_;
+	my $stale = sqlInterval(600);
+	my ($rv,$sth) = Noosphere::dbUpdate($dbh, {
+		WHAT => 'cache', SET => 'build=0, touched=CURRENT_TIMESTAMP',
+		WHERE => "tbl='$table' and objectid=$id and method='$method' and valid=0"
+			. " and build=1 and (touched is null or touched <= now() - $stale)",
+	});
+	$sth->finish();
+	return defined($rv) && $rv > 0;
 }
 
 sub require_apache_user {
-	return if ($ENV{'RENDERALL_ALLOW_ANY_USER'});
-
+	return if $ENV{'RENDERALL_ALLOW_ANY_USER'};
 	my $user = getpwuid($>) || '';
-	return if ($user eq 'apache');
-
-	die "renderall must run as apache; use: sudo -u apache $0\n";
+	die "renderall must run as apache; use: sudo -u apache $0\n" unless $user eq 'apache';
 }
 
-sub prepareRenderLock {
-	my $table = shift;
-	my $id = shift;
-	my $method = shift;
-
+sub renderLockAvailable {
+	my ($table,$id,$method) = @_;
 	my $lockfile = Noosphere::getConfig('cache_root')."/$table/$id/$method/render.lock";
-	return 1 if (!-e $lockfile);
-
-	if (open(my $fh, '+>>', $lockfile)) {
-		if (flock($fh, LOCK_EX | LOCK_NB)) {
-			close($fh);
-			return 1;
-		}
-
-		my $age = time - (stat($lockfile))[9];
-		close($fh);
-		if ($age > $stale_lock_seconds) {
-			print "removing stale render lock $lockfile age=${age}s\n";
-			unlink $lockfile or do {
-				print "could not remove stale render lock $lockfile: $!\n";
-				return 0;
-			};
-			return 1;
-		}
-
-		print "render lock active for $lockfile age=${age}s\n";
-		return 0;
+	return 1 unless -e $lockfile;
+	if (open my $fh, '+>>', $lockfile) {
+		return flock($fh, LOCK_EX | LOCK_NB);
 	}
-
 	print "could not open render lock $lockfile: $!\n";
 	return 0;
 }

@@ -126,8 +126,10 @@ if ($capacity_pid == 0) {
 close $capacity_signal;
 close $capacity_release;
 <$capacity_ready>;
-is(renderLaTeX('.', 'temp/capacity', $latex, 'make4ht', 'TestTableFormatting'), 0,
+my $outcome;
+is(renderLaTeX('.', 'temp/capacity', $latex, 'make4ht', 'TestTableFormatting', \$outcome), 0,
     'global capacity lock rejects a concurrent render without waiting');
+is($outcome, 'capacity', 'background caller can handle the busy host separately');
 like(rendered_output('temp', 'capacity'), qr/Rendering capacity is currently in use/,
     'capacity contention provides a retry message');
 print {$capacity_continue} "release\n";

@@ -315,6 +315,7 @@ sub renderLaTeX {
 	my $latex = shift;
 	my $method = shift;
 	my $fname = shift;
+	my $outcome = shift;
 	local $Noosphere::RenderLog::CURRENT = Noosphere::RenderLog::context(
 		getConfig('render_stage_logging'), $table, $id, $method);
 	return Noosphere::RenderLog::run('render.dispatch', sub {
@@ -361,11 +362,13 @@ sub renderLaTeX {
 	my $render_lock_fh;
 	if (open($render_lock_fh, "+>>", "$dir/render.lock")) {
 		if (!flock($render_lock_fh, LOCK_EX | LOCK_NB)) {
+			$$outcome = 'busy' if $outcome;
 			#dwarn "renderLaTeX already running for $table/$id/$method";
 			write_render_message('Rendering is already in progress.  Please reload shortly.');
 			return 0;
 		}
 	} else {
+		$$outcome = 'unavailable' if $outcome;
 		dwarn "renderLaTeX could not open lock file $dir/render.lock: $!";
 		write_render_message('Rendering could not start because the render lock could not be created.');
 		return 0;
@@ -377,10 +380,12 @@ sub renderLaTeX {
 	my $capacity_lock_fh;
 	if (open($capacity_lock_fh, "+>>", "$path/render-capacity.lock")) {
 		if (!flock($capacity_lock_fh, LOCK_EX | LOCK_NB)) {
+			$$outcome = 'capacity' if $outcome;
 			write_render_message('Rendering capacity is currently in use.  Please reload shortly.');
 			return 0;
 		}
 	} else {
+		$$outcome = 'unavailable' if $outcome;
 		dwarn "renderLaTeX could not open capacity lock $path/render-capacity.lock: $!";
 		write_render_message('Rendering could not start because the capacity lock could not be created.');
 		return 0;
