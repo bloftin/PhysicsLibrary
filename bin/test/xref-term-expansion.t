@@ -31,8 +31,8 @@ sub load_source {
 }
 load_source('Util', qw(UTF8ToAscii UTF8ToLatin1 latin1ToAscii inset));
 load_source('Latex', qw(escapeMathSimple unescapeMathSimple));
-load_source('Indexing', qw(swaptitle));
-load_source('Crossref', qw(addterm generateterms));
+load_source('Indexing', qw(swaptitle getwordlist isstopword));
+load_source('Crossref', qw(addterm generateterms xrefTitleInvalidate xrefRequiredTitleWords));
 
 # Fail quickly on the old recursive path instead of exhausting the test host.
 local $SIG{ALRM} = sub { die "term expansion timed out\n" };
@@ -84,7 +84,13 @@ ok(exists $terms{lc($utf8_prefix)}{$utf8_title}, 'TeX-to-UTF8 accent alias is re
 
 # Exercise the actual caller with a mocked DB, including a legacy blank defines row.
 $INC{'Noosphere/Encyclopedia.pm'} = __FILE__;
-sub getConfig { return $_[0] eq 'index_tbl' ? 'objindex' : 'objects' }
+sub getConfig {
+    my ($key) = @_;
+    return 'objindex' if $key eq 'index_tbl';
+    return 'wordidx' if $key eq 'widx_tbl';
+    return [qw(of to and)] if $key eq 'stopwords';
+    return 'objects';
+}
 sub dbSelect { return (1, 'statement') }
 sub dbGetRows {
     return (
@@ -111,4 +117,68 @@ for my $logging (0, 1) {
 my @unexpected = grep { !/^PL_RENDER / } @warnings;
 is_deeply(\@unexpected, [], 'no undefined-capture or recursion warnings');
 alarm 0;
+
+my $incident = 'From Electrostatics to Electrical Measurements, Circuits, and RF Engineering';
+is_deeply([xrefRequiredTitleWords($incident)], [qw(electrostatics electrical rf)],
+    'incident title gives literal requirements beyond the common first word');
+is_deeply([xrefRequiredTitleWords('center of mass relation')], ['mass'],
+    'ordinary cross-reference keeps its interior term');
+is_deeply([xrefRequiredTitleWords('Euler Formula, Leonhard')], ['euler'],
+    'requirements follow the renderer index-form title swap');
+is_deeply([xrefRequiredTitleWords('vector spaces')], [],
+    'two-word titles retain the legacy lookup');
+is_deeply([xrefRequiredTitleWords('Schr\"odinger wave equation')], [],
+    'TeX and encoding aliases retain the legacy lookup');
+
+subtest 'publication invalidates only matching candidates' => sub {
+    plan skip_all => 'optional DBD::SQLite needed to exercise the candidate query'
+        unless eval { require DBI; require DBD::SQLite; 1 };
+
+    local $dbh = DBI->connect('dbi:SQLite:dbname=:memory:', '', '', { RaiseError => 1 });
+    $dbh->do('CREATE TABLE objects (uid INTEGER PRIMARY KEY, data TEXT)');
+    $dbh->do('CREATE TABLE wordidx (wid INTEGER, objectid INTEGER, tbl TEXT)');
+    $dbh->do('CREATE TABLE words (uid INTEGER, word TEXT)');
+    load_source('Indexing', 'getwid');
+
+    $dbh->do("INSERT INTO words VALUES (1,'from'),(2,'center'),(3,'vector')");
+    my @source = (
+        [10, 'From a previous example, we obtain the result.'],
+        [11, "\\textbf{$incident}"],
+        [12, 'From electrostatics we can build electrical devices.'],
+        [13, 'Center of \emph{mass} relations are useful.'],
+        [14, 'Center the wheel in the frame.'],
+        [15, 'Vector spaces are useful.'],
+        [16, $incident],
+    );
+    $dbh->do('INSERT INTO objects VALUES (?,?)', undef, @$_) for @source;
+    $dbh->do("INSERT INTO wordidx VALUES (1,10,'objects'),(1,11,'objects'),
+        (1,11,'objects'),(1,12,'objects'),(2,13,'objects'),(2,14,'objects'),
+        (3,15,'objects'),(1,16,'collab')");
+
+    my (@build, @valid);
+    no warnings qw(redefine once);
+    local *dbSelect = sub {
+        my ($db, $q) = @_;
+        my $sth = $db->prepare("SELECT $q->{WHAT} FROM $q->{FROM} WHERE $q->{WHERE}");
+        return ($sth->execute(), $sth);
+    };
+    local *setbuildflag_off = sub { push @build, [@_] };
+    local *setvalidflag_off = sub { push @valid, [@_] };
+    xrefTitleInvalidate($incident, 'objects');
+    is_deeply(\@valid, [['objects', 11]],
+        'rejects common-word and partial hits; formatted source and duplicate postings work');
+    is_deeply(\@build, \@valid, 'matches retain the existing all-method cache reset');
+    like($warnings[-1], qr/^PL_XREF_INVALIDATE .* required_words=3 articles=1/,
+        'logs the candidate count without dumping the title or source');
+
+    @valid = ();
+    xrefTitleInvalidate('center of mass relation', 'objects');
+    is_deeply(\@valid, [['objects', 13]], 'keeps a formatted reference with a plural ending');
+    @valid = ();
+    xrefTitleInvalidate('vector spaces', 'objects');
+    is_deeply(\@valid, [['objects', 15]], 'short titles still invalidate');
+    @valid = ();
+    xrefTitleInvalidate('unknown title', 'objects');
+    is_deeply(\@valid, [], 'missing dictionary word is still a no-op');
+};
 done_testing();

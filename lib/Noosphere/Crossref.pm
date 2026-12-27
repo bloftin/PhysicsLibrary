@@ -1372,21 +1372,49 @@ sub xrefTitleInvalidate {
 	
 	return if (not $wid);
 
-	# select objects that contain the first significant word
-	#
-	#dwarn "xrefTitleInvalidate select objects that contain the first sig word: widx:\n$widx\nwid:\n$wid\ntbl:\n$table";
-	my ($rv,$sth) = dbSelect($dbh,{WHAT=>'distinct objectid',FROM=>$widx,WHERE=>"wid=$wid and tbl='$table'"});
+	# The index supplies candidates, not proof of a phrase match. Refine
+	# ordinary titles against the source: getPlainText can drop whole
+	# formatting commands that the renderer can link through.
+	my @required = xrefRequiredTitleWords($title);
+	my $from = "$widx wi";
+	my $where = "wi.wid=$wid and wi.tbl='$table'";
+	if (@required) {
+		$from .= " join $table o on o.uid=wi.objectid";
+		$where .= join('', map { " and lower(o.data) like '%$_%'" } @required);
+	}
+	my ($rv,$sth) = dbSelect($dbh,{WHAT=>'distinct wi.objectid',FROM=>$from,WHERE=>$where});
+	unless ($rv) {
+		$sth->finish() if $sth;
+		return;
+	}
 	
 	# go through and invalidate them all
 	#
+	my $count = 0;
 	while (my $row = $sth->fetchrow_hashref()) {
 		# TODO: somehow we need to be able to kill a process which might 
 		# be building this object (the build flag would be on but valid off)
 		#dwarn "xrefTitleInvalidate invalidate";
 		setbuildflag_off($table,$row->{objectid});
 		setvalidflag_off($table,$row->{objectid});
+		$count++;
 	}
 	$sth->finish();
+	warn "PL_XREF_INVALIDATE table=$table word_id=$wid required_words="
+		. scalar(@required) . " articles=$count\n";
+}
+
+sub xrefRequiredTitleWords {
+	my ($title) = @_;
+	# Only use literal ASCII interior words. Matching can change the first
+	# or last word for possessives and plurals, and complex titles can have
+	# math or encoding aliases. Leave those cases to the legacy index lookup.
+	return () unless $title =~ /\A[A-Za-z0-9, \t]+\z/;
+	my @parts = split ' ', swaptitle($title);
+	return () if @parts < 3;
+	my %seen;
+	return grep { /\A[a-z]{2,32}\z/ && !isstopword($_) && !$seen{$_}++ }
+		map { lc } @parts[1 .. $#parts - 1];
 }
 
 # call this when a title changes
