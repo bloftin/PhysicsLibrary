@@ -119,6 +119,7 @@ sub editEncyclopedia {
 	my $userinf = shift;
 	my $upload = shift;
 	my $rec = shift;
+	normalizeEncyclopediaSourceParams($params);
 	
 	#dwarn "editEncyclopedia started"; 
 

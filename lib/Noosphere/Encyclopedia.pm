@@ -578,8 +578,11 @@ sub getEnRefsTo {
 	
 	my $html = '';
 	
-	my $id = ($params->{'name'} ? getidbyname($params->{'name'}):$params->{'id'});
-	my $table = $params->{'from'};
+	my $table = $params->{'from'} || getConfig('en_tbl');
+	return errorMessage('Invalid encyclopedia collection.') unless $table eq getConfig('en_tbl');
+	my $id = ($params->{'name'} ? getidbyname($params->{'name'}, $table):$params->{'id'});
+	return errorMessage('Cannot find that encyclopedia entry.')
+		unless defined($id) && $id =~ /\A[0-9]+\z/;
 	
 	my @refs = xrefGetLinksTo($table,$id);
 
@@ -730,6 +733,7 @@ sub addEncyclopedia {
 	$template->addText('<entry>');
  
 	return errorMessage('You can\'t post anonymously.') if ($user_info->{uid} <= 0);
+	normalizeEncyclopediaSourceParams($params);
  
 	
 	# handle post - done editing
@@ -1483,10 +1487,25 @@ sub checkEncyclopediaEntry {
 
 sub normalizeEncyclopediaSourceParams {
 	my $params = shift;
+	normalizeEncyclopediaMetadataParams($params);
 
 	foreach my $key ('preamble', 'data') {
 		next unless defined $params->{$key};
 		$params->{$key} = normalizeSubmittedTeXSource($params->{$key});
+	}
+}
+
+sub normalizeEncyclopediaMetadataParams {
+	my $params = shift;
+
+	# Multipart form values are bytes; TT previews and MariaDB text binds are
+	# character strings. Decode once before mixing them, not on each round trip.
+	foreach my $key (qw(title synonyms defines related keywords pronounce parent revcomment)) {
+		next unless defined($params->{$key}) && !is_utf8($params->{$key});
+		my $bytes = $params->{$key};
+		my $decoded = eval { decode('UTF-8', $bytes, FB_CROAK) };
+		$params->{$key} = defined($decoded) ? $decoded
+			: decode('ISO-8859-1', $params->{$key});
 	}
 }
 
